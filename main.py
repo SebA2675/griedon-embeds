@@ -353,7 +353,16 @@ class EmbedBot(discord.Client):
         await automation.handle_member_event(member, "welcome")
 
     async def on_member_remove(self, member):
+        access.invalidate_user(member.guild.id, member.id)
         await automation.handle_member_event(member, "goodbye")
+
+    async def on_member_update(self, before, after):
+        if before.roles != after.roles or before.guild_permissions != after.guild_permissions:
+            access.invalidate_user(after.guild.id, after.id)
+
+    async def on_guild_role_update(self, before, after):
+        if before.permissions != after.permissions:
+            access.invalidate_guild(after.guild.id)
 
     async def on_message(self, message):
         await automation.handle_message(self, message)

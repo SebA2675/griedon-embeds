@@ -9,20 +9,41 @@ CACHE_SECONDS = 60
 _cache = {}
 
 
-async def is_admin(user_id, guild):
+def invalidate_user(guild_id, user_id):
+    _cache.pop((int(guild_id), str(user_id)), None)
+
+
+def invalidate_guild(guild_id):
+    gid = int(guild_id)
+    for k in [k for k in _cache if k[0] == gid]:
+        _cache.pop(k, None)
+
+
+async def _get_perms(user_id, guild):
     key = (guild.id, str(user_id))
     now = time.time()
     hit = _cache.get(key)
     if hit and hit[1] > now:
         return hit[0]
-    result = False
+    perms = {"admin": False, "editor": False, "webhooks": False}
     try:
         member = guild.get_member(int(user_id)) or await guild.fetch_member(int(user_id))
-        result = bool(member.guild_permissions.administrator or db.is_editor(guild.id, user_id))
-    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-        result = False
-    _cache[key] = (result, now + CACHE_SECONDS)
-    return result
+        if member is not None:
+            gp = member.guild_permissions
+            perms = {
+                "admin": bool(gp.administrator),
+                "editor": bool(db.is_editor(guild.id, user_id)),
+                "webhooks": bool(gp.administrator or gp.manage_webhooks),
+            }
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError, TypeError):
+        perms = {"admin": False, "editor": False, "webhooks": False}
+    _cache[key] = (perms, now + CACHE_SECONDS)
+    return perms
+
+
+async def is_admin(user_id, guild):
+    perms = await _get_perms(user_id, guild)
+    return bool(perms["admin"] or perms["editor"])
 
 
 async def accessible_guilds(client, user_id, owner_id):
@@ -36,7 +57,7 @@ async def accessible_guilds(client, user_id, owner_id):
     return found
 
 
-async def require_guild(client, user_id, owner_id, guild_id):
+def _resolve_approved_guild(client, user_id, owner_id, guild_id):
     try:
         guild = client.get_guild(int(guild_id))
     except (TypeError, ValueError):
@@ -45,6 +66,31 @@ async def require_guild(client, user_id, owner_id, guild_id):
         raise HTTPException(404, "Server not found")
     if user_id != owner_id:
         approved = str(guild.id) in set(db.list_allowed_ids())
-        if not approved or not await is_admin(user_id, guild):
-            raise HTTPException(403, "You need to be an Administrator of that server")
+        if not approved:
+            raise HTTPException(403, "This server is not approved")
+    return guild
+
+
+async def require_guild(client, user_id, owner_id, guild_id):
+    guild = _resolve_approved_guild(client, user_id, owner_id, guild_id)
+    if user_id != owner_id and not await is_admin(user_id, guild):
+        raise HTTPException(403, "You need to be an Administrator or Editor of that server")
+    return guild
+
+
+async def require_discord_admin(client, user_id, owner_id, guild_id):
+    guild = _resolve_approved_guild(client, user_id, owner_id, guild_id)
+    if user_id != owner_id:
+        perms = await _get_perms(user_id, guild)
+        if not perms["admin"]:
+            raise HTTPException(403, "Only Discord Administrators can perform this action")
+    return guild
+
+
+async def require_webhook_perm(client, user_id, owner_id, guild_id):
+    guild = _resolve_approved_guild(client, user_id, owner_id, guild_id)
+    if user_id != owner_id:
+        perms = await _get_perms(user_id, guild)
+        if not perms["webhooks"]:
+            raise HTTPException(403, "You need Administrator or Manage Webhooks permission")
     return guild

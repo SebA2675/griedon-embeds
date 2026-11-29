@@ -9,8 +9,11 @@ DB_PATH = "data.db"
 
 
 def connect():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
@@ -24,6 +27,7 @@ def text_hash(text):
 
 def init_db():
     with closing(connect()) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS messages (
@@ -341,6 +345,36 @@ def init_db():
                 gid = None
             if gid:
                 conn.execute("UPDATE messages SET guild_id = ? WHERE id = ?", (str(gid), row["id"]))
+        if "version" not in cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+        scols = {r["name"] for r in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+        if "schedule_revision" not in scols:
+            conn.execute("ALTER TABLE schedules ADD COLUMN schedule_revision INTEGER NOT NULL DEFAULT 1")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schedule_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                schedule_id INTEGER NOT NULL,
+                scheduled_for INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                channel_id TEXT,
+                message_name TEXT NOT NULL,
+                layout_json TEXT NOT NULL,
+                replace_previous INTEGER NOT NULL DEFAULT 0,
+                schedule_revision INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'pending',
+                claim_token TEXT,
+                claimed_at INTEGER,
+                retry_at INTEGER,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(schedule_id, scheduled_for)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sched_deliv_due ON schedule_deliveries(status, retry_at)")
         conn.commit()
 
 
@@ -455,6 +489,7 @@ def update_message(message_id, name, layout, guild_id):
                 layout_json = ?,
                 layout_hash = ?,
                 updated_at = ?,
+                version = version + 1,
                 posted_message_id = CASE WHEN guild_id = ? THEN posted_message_id ELSE NULL END,
                 channel_id = CASE WHEN guild_id = ? THEN channel_id ELSE NULL END,
                 webhook_id = CASE WHEN guild_id = ? THEN webhook_id ELSE NULL END,
@@ -466,6 +501,37 @@ def update_message(message_id, name, layout, guild_id):
         conn.commit()
         changed = cur.rowcount
     return get_message(message_id) if changed else None
+
+
+def update_message_checked(message_id, name, layout, guild_id, expected_version):
+    forget(message_id)
+    text = json.dumps(layout)
+    now = int(time.time())
+    with closing(connect()) as conn:
+        cur = conn.execute(
+            """
+            UPDATE messages SET
+                name = ?,
+                layout_json = ?,
+                layout_hash = ?,
+                updated_at = ?,
+                version = version + 1,
+                posted_message_id = CASE WHEN guild_id = ? THEN posted_message_id ELSE NULL END,
+                channel_id = CASE WHEN guild_id = ? THEN channel_id ELSE NULL END,
+                webhook_id = CASE WHEN guild_id = ? THEN webhook_id ELSE NULL END,
+                guild_id = ?
+            WHERE id = ? AND version = ? AND deleted_at = 0
+            """,
+            (name, text, text_hash(text), now, guild_id, guild_id, guild_id, guild_id, message_id, int(expected_version)),
+        )
+        conn.commit()
+        changed = cur.rowcount
+    if changed:
+        return "ok", get_message(message_id)
+    current = get_message(message_id)
+    if not current:
+        return "not_found", None
+    return "conflict", current
 
 
 def delete_message(message_id):
@@ -679,7 +745,12 @@ def count_schedules_guild(guild_id):
 
 
 def delete_schedule(schedule_id):
+    now = int(time.time())
     with closing(connect()) as conn:
+        conn.execute(
+            "UPDATE schedule_deliveries SET status = 'skipped', last_error = 'Schedule deleted', updated_at = ? WHERE schedule_id = ? AND status = 'pending'",
+            (now, schedule_id),
+        )
         cur = conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
         conn.commit()
         return cur.rowcount > 0
@@ -1441,3 +1512,173 @@ def delete_custom_command(cmd_id):
     with closing(connect()) as conn:
         conn.execute("DELETE FROM custom_commands WHERE id = ?", (cmd_id,))
         conn.commit()
+
+
+# ---------- Persistent schedule deliveries ----------
+
+def _delivery_dict(row):
+    d = dict(row)
+    d["layout"] = json.loads(d.pop("layout_json"))
+    d["replace_previous"] = bool(d["replace_previous"])
+    return d
+
+
+def materialize_and_advance_schedules(now, max_late_seconds, advance_fn):
+    """Atomically materialize at most 1 latest occurrence per due schedule and advance schedules.next_run."""
+    with closing(connect()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM schedules WHERE active = 1 AND next_run IS NOT NULL AND next_run <= ? ORDER BY next_run",
+            (now,),
+        ).fetchall()
+        for r in rows:
+            s = schedule_dict(r)
+            msg = conn.execute("SELECT * FROM messages WHERE id = ? AND deleted_at = 0", (s["message_id"],)).fetchone()
+            slot = int(s["next_run"])
+            next_slot = slot
+            new_date = s["run_date"]
+            active = True
+
+            if s["repeat"] == "once":
+                next_slot = None
+                active = False
+            else:
+                try:
+                    cur_slot = slot
+                    cur_date = s["run_date"]
+                    # Jump forward past `now` in one pass, keeping `slot` as the latest missed slot <= now
+                    for _ in range(10000):
+                        nd, ns = advance_fn(cur_date, s["run_time"], s["tz"], s["repeat"], now, current_ts=cur_slot)
+                        if ns is None or ns > now:
+                            new_date, next_slot = nd, ns
+                            break
+                        slot = ns
+                        cur_date = nd
+                        cur_slot = ns
+                except ValueError:
+                    next_slot = None
+                    active = False
+
+            if msg and str(msg["guild_id"] or "") == s["guild_id"]:
+                too_late = (now - slot) > max_late_seconds
+                status = "skipped" if too_late else "pending"
+                err = "Skipped: bot offline past delivery window" if too_late else None
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO schedule_deliveries (
+                        schedule_id, scheduled_for, action, channel_id, message_name,
+                        layout_json, replace_previous, schedule_revision, status,
+                        retry_at, attempt_count, last_error, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        s["id"], slot, s["action"], s["channel_id"], msg["name"],
+                        msg["layout_json"], 1 if s["replace_previous"] else 0,
+                        int(r["schedule_revision"]) if "schedule_revision" in r.keys() else 1,
+                        status, slot if not too_late else None, err, now, now,
+                    ),
+                )
+            conn.execute(
+                "UPDATE schedules SET next_run = ?, run_date = ?, active = ? WHERE id = ?",
+                (next_slot, new_date, 1 if active else 0, s["id"]),
+            )
+        conn.commit()
+
+
+def claim_due_deliveries(now, claim_token, claim_ttl=180):
+    stale_before = now - claim_ttl
+    with closing(connect()) as conn:
+        conn.execute(
+            """
+            UPDATE schedule_deliveries
+            SET status = 'processing', claim_token = ?, claimed_at = ?, updated_at = ?
+            WHERE (status = 'pending' AND retry_at IS NOT NULL AND retry_at <= ?)
+               OR (status = 'processing' AND claimed_at IS NOT NULL AND claimed_at < ?)
+            """,
+            (claim_token, now, now, now, stale_before),
+        )
+        rows = conn.execute(
+            "SELECT * FROM schedule_deliveries WHERE status = 'processing' AND claim_token = ? ORDER BY scheduled_for",
+            (claim_token,),
+        ).fetchall()
+        conn.commit()
+    return [_delivery_dict(r) for r in rows]
+
+
+def verify_claim(delivery_id, claim_token):
+    with closing(connect()) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM schedule_deliveries WHERE id = ? AND status = 'processing' AND claim_token = ?",
+            (delivery_id, claim_token),
+        ).fetchone()
+    return row is not None
+
+
+def renew_claim(delivery_id, claim_token, now):
+    with closing(connect()) as conn:
+        cur = conn.execute(
+            "UPDATE schedule_deliveries SET claimed_at = ?, updated_at = ? WHERE id = ? AND status = 'processing' AND claim_token = ?",
+            (now, now, delivery_id, claim_token),
+        )
+        conn.commit()
+    return cur.rowcount > 0
+
+
+def complete_delivery(delivery_id, schedule_id, claim_token, now, status_text):
+    with closing(connect()) as conn:
+        cur = conn.execute(
+            """
+            UPDATE schedule_deliveries
+            SET status = 'sent', claim_token = NULL, last_error = NULL, updated_at = ?
+            WHERE id = ? AND status = 'processing' AND claim_token = ?
+            """,
+            (now, delivery_id, claim_token),
+        )
+        if cur.rowcount > 0:
+            conn.execute(
+                "UPDATE schedules SET last_run = ?, last_status = ? WHERE id = ?",
+                (now, status_text[:300], schedule_id),
+            )
+        conn.commit()
+    return cur.rowcount > 0
+
+
+def retry_or_fail_delivery(delivery_id, schedule_id, claim_token, now, next_retry_at, err_text, max_attempts=3, permanent=False):
+    with closing(connect()) as conn:
+        row = conn.execute(
+            "SELECT attempt_count FROM schedule_deliveries WHERE id = ? AND status = 'processing' AND claim_token = ?",
+            (delivery_id, claim_token),
+        ).fetchone()
+        if not row:
+            return None
+        attempts = int(row["attempt_count"]) + 1
+        if permanent or attempts >= max_attempts:
+            cur = conn.execute(
+                """
+                UPDATE schedule_deliveries
+                SET status = 'failed', claim_token = NULL, attempt_count = ?, last_error = ?, updated_at = ?
+                WHERE id = ? AND status = 'processing' AND claim_token = ?
+                """,
+                (attempts, err_text[:300], now, delivery_id, claim_token),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    "UPDATE schedules SET last_run = ?, last_status = ? WHERE id = ?",
+                    (now, err_text[:300], schedule_id),
+                )
+            conn.commit()
+            return "failed"
+        conn.execute(
+            """
+            UPDATE schedule_deliveries
+            SET status = 'pending', claim_token = NULL, claimed_at = NULL,
+                retry_at = ?, attempt_count = ?, last_error = ?, updated_at = ?
+            WHERE id = ? AND status = 'processing' AND claim_token = ?
+            """,
+            (next_retry_at, attempts, err_text[:300], now, delivery_id, claim_token),
+        )
+        conn.execute(
+            "UPDATE schedules SET last_run = ?, last_status = ? WHERE id = ?",
+            (now, f"Retry {attempts}/{max_attempts}: {err_text}"[:300], schedule_id),
+        )
+        conn.commit()
+        return "retrying"

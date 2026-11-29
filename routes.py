@@ -1,3 +1,5 @@
+import asyncio
+import hmac
 import json
 import re
 import time
@@ -10,7 +12,7 @@ import secrets
 import aiohttp
 import io
 from fastapi import APIRouter, Header, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -54,6 +56,12 @@ class StrictModel(BaseModel):
 class MessageIn(StrictModel):
     name: str
     layout: dict
+
+
+class MessageUpdateIn(StrictModel):
+    name: str
+    layout: dict
+    version: StrictInt
 
 
 class SendIn(StrictModel):
@@ -784,6 +792,12 @@ def make_router(require_user, get_client, owner_id):
     async def user_guild(uid, guild_id):
         return await access.require_guild(get_client(), uid, owner_id, guild_id)
 
+    async def require_discord_admin(uid, guild_id):
+        return await access.require_discord_admin(get_client(), uid, owner_id, guild_id)
+
+    async def require_webhook_perm(uid, guild_id):
+        return await access.require_webhook_perm(get_client(), uid, owner_id, guild_id)
+
     async def load_message(message_id, uid):
         found = db.get_message(message_id)
         if not found:
@@ -826,16 +840,23 @@ def make_router(require_user, get_client, owner_id):
         return await load_message(message_id, uid)
 
     @router.put("/messages/{message_id}")
-    async def save(message_id: int, body: MessageIn, authorization: str = Header(default=None)):
+    async def save(message_id: int, body: MessageUpdateIn, authorization: str = Header(default=None)):
         uid = require_user(authorization)
         found = await load_message(message_id, uid)
         check_layout(body.layout)
         gid = str(body.layout.get("guild_id") or found["guild_id"] or "")
         await user_guild(uid, gid)
-        updated = db.update_message(message_id, clean_name(body.name), body.layout, gid)
-        if not updated:
+        status, result = await asyncio.to_thread(
+            db.update_message_checked, message_id, clean_name(body.name), body.layout, gid, body.version
+        )
+        if status == "not_found":
             raise HTTPException(404, "Message not found")
-        return updated
+        if status == "conflict":
+            return JSONResponse(
+                {"detail": "Message was modified by someone else.", "current": result},
+                status_code=409,
+            )
+        return result
 
     @router.delete("/messages/{message_id}")
     async def remove(message_id: int, authorization: str = Header(default=None)):
@@ -912,7 +933,7 @@ def make_router(require_user, get_client, owner_id):
     @router.get("/guilds/{guild_id}/channels/{channel_id}/webhooks")
     async def list_channel_webhooks(guild_id: str, channel_id: str, authorization: str = Header(default=None)):
         uid = require_user(authorization)
-        await user_guild(uid, guild_id)
+        await require_webhook_perm(uid, guild_id)
         ch = find_channel(get_client(), guild_id, channel_id)
         if isinstance(ch, discord.Thread) and ch.parent:
             ch = ch.parent
@@ -922,7 +943,7 @@ def make_router(require_user, get_client, owner_id):
     @router.post("/guilds/{guild_id}/channels/{channel_id}/webhooks")
     async def create_channel_webhook(guild_id: str, channel_id: str, body: WebhookCreateIn, authorization: str = Header(default=None)):
         uid = require_user(authorization)
-        await user_guild(uid, guild_id)
+        await require_webhook_perm(uid, guild_id)
         ch = find_channel(get_client(), guild_id, channel_id)
         if isinstance(ch, discord.Thread) and ch.parent:
             ch = ch.parent
@@ -938,7 +959,7 @@ def make_router(require_user, get_client, owner_id):
     @router.delete("/guilds/{guild_id}/channels/{channel_id}/webhooks/{hook_id}")
     async def delete_channel_webhook(guild_id: str, channel_id: str, hook_id: str, authorization: str = Header(default=None)):
         uid = require_user(authorization)
-        await user_guild(uid, guild_id)
+        await require_webhook_perm(uid, guild_id)
         ch = find_channel(get_client(), guild_id, channel_id)
         if isinstance(ch, discord.Thread) and ch.parent:
             ch = ch.parent
@@ -1840,19 +1861,21 @@ def make_router(require_user, get_client, owner_id):
     @router.post("/guilds/{guild_id}/editors")
     async def add_guild_editor(guild_id: str, body: EditorIn, authorization: str = Header(default=None)):
         uid = require_user(authorization)
-        await user_guild(uid, guild_id)
+        await require_discord_admin(uid, guild_id)
         target_uid = body.user_id.strip()
         if not target_uid.isdigit():
             bad("User ID must be numbers only")
         db.add_editor(guild_id, target_uid)
+        access.invalidate_user(guild_id, target_uid)
         db.log_audit(guild_id, uid, "editor_add", f"Added editor {target_uid}")
         return {"ok": True}
 
     @router.delete("/guilds/{guild_id}/editors/{target_uid}")
     async def remove_guild_editor(guild_id: str, target_uid: str, authorization: str = Header(default=None)):
         uid = require_user(authorization)
-        await user_guild(uid, guild_id)
+        await require_discord_admin(uid, guild_id)
         db.remove_editor(guild_id, target_uid)
+        access.invalidate_user(guild_id, target_uid)
         db.log_audit(guild_id, uid, "editor_remove", f"Removed editor {target_uid}")
         return {"deleted": True}
 
@@ -1888,8 +1911,8 @@ def make_router(require_user, get_client, owner_id):
     @router.delete("/guilds/{guild_id}/data")
     async def wipe_guild_data(guild_id: str, authorization: str = Header(default=None)):
         uid = require_user(authorization)
-        await user_guild(uid, guild_id)
-        db.delete_guild_data(guild_id)
+        await require_discord_admin(uid, guild_id)
+        await asyncio.to_thread(db.delete_guild_data, guild_id)
         return {"deleted": True}
 
     # ----- Remaining PDF features: Import Link, Share Draft, Link Checker, Triggers, Custom Cmds -----
@@ -2039,7 +2062,7 @@ def make_router(require_user, get_client, owner_id):
         if not t:
             raise HTTPException(404, "Trigger not found")
         secret = (authorization[7:] if authorization and authorization.startswith("Bearer ") else "") or str(body.get("secret") or "")
-        if not secret or hashlib.sha256(secret.encode()).hexdigest() != t["token_hash"]:
+        if not secret or not hmac.compare_digest(hashlib.sha256(secret.encode()).hexdigest(), t["token_hash"]):
             raise HTTPException(401, "Invalid trigger secret")
         msg = db.get_message(t["message_id"])
         if not msg:

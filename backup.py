@@ -52,7 +52,7 @@ def snapshot():
     fd, tmp = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     try:
-        src = sqlite3.connect(db.DB_PATH)
+        src = db.connect()
         dst = sqlite3.connect(tmp)
         try:
             src.backup(dst)
