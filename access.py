@@ -53,8 +53,36 @@ async def accessible_guilds(client, user_id, owner_id):
         if user_id == owner_id:
             found.append(g)
         elif str(g.id) in allowed and await is_admin(user_id, g):
-            found.append(g)
+            r = db.get_active_restriction(g.id)
+            if not r or r["level"] not in ("suspended", "blacklist"):
+                found.append(g)
     return found
+
+
+async def accessible_guilds_with_roles(client, user_id, owner_id):
+    allowed = set(db.list_allowed_ids())
+    found = []
+    for g in client.guilds:
+        if user_id == owner_id:
+            found.append((g, "owner"))
+        elif str(g.id) in allowed:
+            perms = await _get_perms(user_id, g)
+            if perms["admin"] or perms["editor"]:
+                r = db.get_active_restriction(g.id)
+                if not r or r["level"] not in ("suspended", "blacklist"):
+                    found.append((g, "admin" if perms["admin"] else "editor"))
+    return found
+
+
+def _check_restriction(guild_id, user_id, owner_id):
+    if user_id == owner_id:
+        return
+    r = db.get_active_restriction(guild_id)
+    if r and r["level"] in ("suspended", "blacklist"):
+        detail = f"This server is {r['level']}"
+        if r.get("reason"):
+            detail += f": {r['reason']}"
+        raise HTTPException(403, detail)
 
 
 def _resolve_approved_guild(client, user_id, owner_id, guild_id):
@@ -64,6 +92,7 @@ def _resolve_approved_guild(client, user_id, owner_id, guild_id):
         raise HTTPException(400, "Bad server id")
     if guild is None:
         raise HTTPException(404, "Server not found")
+    _check_restriction(guild.id, user_id, owner_id)
     if user_id != owner_id:
         approved = str(guild.id) in set(db.list_allowed_ids())
         if not approved:

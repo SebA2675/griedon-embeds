@@ -375,6 +375,73 @@ def init_db():
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sched_deliv_due ON schedule_deliveries(status, retry_at)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS guild_metadata (
+                guild_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                owner_id TEXT NOT NULL DEFAULT '',
+                member_count_cached INTEGER NOT NULL DEFAULT 0,
+                first_seen_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                left_at INTEGER
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS server_restrictions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id TEXT NOT NULL,
+                level TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                internal_notes TEXT NOT NULL DEFAULT '',
+                actor_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                active INTEGER NOT NULL DEFAULT 1,
+                resolved_at INTEGER,
+                resolved_by TEXT
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_srv_rest_active ON server_restrictions(guild_id, active)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS platform_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL DEFAULT '',
+                target_id TEXT NOT NULL DEFAULT '',
+                details_json TEXT NOT NULL DEFAULT '{}',
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_plat_audit_time ON platform_audit_log(created_at DESC)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS platform_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_by TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS backup_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                status TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
         conn.commit()
 
 
@@ -1700,3 +1767,313 @@ def list_guild_deliveries(guild_id, limit=25):
             (str(guild_id), int(limit)),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def upsert_guild_metadata(guild_id, name="", owner_id="", member_count=0):
+    now = int(time.time())
+    gid = str(guild_id)
+    with closing(connect()) as conn:
+        existing = conn.execute("SELECT first_seen_at FROM guild_metadata WHERE guild_id = ?", (gid,)).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE guild_metadata
+                SET name = COALESCE(NULLIF(?, ''), name),
+                    owner_id = COALESCE(NULLIF(?, ''), owner_id),
+                    member_count_cached = ?,
+                    last_seen_at = ?,
+                    left_at = NULL
+                WHERE guild_id = ?
+                """,
+                (str(name or ""), str(owner_id or ""), int(member_count or 0), now, gid),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO guild_metadata (guild_id, name, owner_id, member_count_cached, first_seen_at, last_seen_at, left_at)
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (gid, str(name or ""), str(owner_id or ""), int(member_count or 0), now, now),
+            )
+        conn.commit()
+
+
+def mark_guild_left(guild_id):
+    now = int(time.time())
+    with closing(connect()) as conn:
+        conn.execute("UPDATE guild_metadata SET left_at = ? WHERE guild_id = ?", (now, str(guild_id)))
+        conn.commit()
+
+
+def get_guild_metadata(guild_id):
+    with closing(connect()) as conn:
+        row = conn.execute("SELECT * FROM guild_metadata WHERE guild_id = ?", (str(guild_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def list_guild_metadata():
+    with closing(connect()) as conn:
+        rows = conn.execute("SELECT * FROM guild_metadata ORDER BY last_seen_at DESC").fetchall()
+    return {r["guild_id"]: dict(r) for r in rows}
+
+
+def get_active_restriction(guild_id):
+    now = int(time.time())
+    gid = str(guild_id)
+    with closing(connect()) as conn:
+        row = conn.execute(
+            "SELECT * FROM server_restrictions WHERE guild_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+            (gid,),
+        ).fetchone()
+        if not row:
+            return None
+        if row["expires_at"] and int(row["expires_at"]) <= now:
+            conn.execute(
+                "UPDATE server_restrictions SET active = 0, resolved_at = ?, resolved_by = 'expired' WHERE id = ?",
+                (now, row["id"]),
+            )
+            conn.commit()
+            return None
+        return dict(row)
+
+
+def list_active_restrictions():
+    now = int(time.time())
+    with closing(connect()) as conn:
+        conn.execute(
+            "UPDATE server_restrictions SET active = 0, resolved_at = ?, resolved_by = 'expired' "
+            "WHERE active = 1 AND expires_at IS NOT NULL AND expires_at <= ?",
+            (now, now),
+        )
+        conn.commit()
+        rows = conn.execute("SELECT * FROM server_restrictions WHERE active = 1 ORDER BY id DESC").fetchall()
+    return {r["guild_id"]: dict(r) for r in rows}
+
+
+def list_restriction_history(guild_id=None, limit=100):
+    with closing(connect()) as conn:
+        if guild_id:
+            rows = conn.execute(
+                "SELECT * FROM server_restrictions WHERE guild_id = ? ORDER BY id DESC LIMIT ?",
+                (str(guild_id), int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM server_restrictions ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_server_restriction(guild_id, level, reason, internal_notes, actor_id, expires_at=None):
+    now = int(time.time())
+    gid = str(guild_id)
+    with closing(connect()) as conn:
+        conn.execute(
+            "UPDATE server_restrictions SET active = 0, resolved_at = ?, resolved_by = ? WHERE guild_id = ? AND active = 1",
+            (now, str(actor_id), gid),
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO server_restrictions (guild_id, level, reason, internal_notes, actor_id, created_at, expires_at, active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (gid, str(level), str(reason or "")[:400], str(internal_notes or "")[:1000], str(actor_id), now, expires_at),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM server_restrictions WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+def lift_server_restriction(guild_id, actor_id):
+    now = int(time.time())
+    with closing(connect()) as conn:
+        cur = conn.execute(
+            "UPDATE server_restrictions SET active = 0, resolved_at = ?, resolved_by = ? WHERE guild_id = ? AND active = 1",
+            (now, str(actor_id), str(guild_id)),
+        )
+        conn.commit()
+    return cur.rowcount > 0
+
+
+def log_platform_action(actor_id, action, target_type="", target_id="", details=None):
+    now = int(time.time())
+    with closing(connect()) as conn:
+        conn.execute(
+            """
+            INSERT INTO platform_audit_log (actor_id, action, target_type, target_id, details_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (str(actor_id), str(action)[:80], str(target_type)[:40], str(target_id)[:64], json.dumps(details or {}), now),
+        )
+        conn.commit()
+
+
+def list_platform_audit(limit=100, q="", action=""):
+    clauses = []
+    params = []
+    if q:
+        like = f"%{q}%"
+        clauses.append("(actor_id LIKE ? OR target_id LIKE ? OR action LIKE ? OR details_json LIKE ?)")
+        params.extend([like, like, like, like])
+    if action:
+        clauses.append("action = ?")
+        params.append(action)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(int(limit))
+    with closing(connect()) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM platform_audit_log {where} ORDER BY id DESC LIMIT ?",
+            params,
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["details"] = json.loads(d.pop("details_json") or "{}")
+        except Exception:
+            d["details"] = {}
+        out.append(d)
+    return out
+
+
+DEFAULT_PLATFORM_SETTINGS = {
+    "registration_mode": "open",
+    "maintenance_mode": False,
+    "global_notice": "",
+}
+
+
+def get_platform_settings():
+    out = dict(DEFAULT_PLATFORM_SETTINGS)
+    with closing(connect()) as conn:
+        rows = conn.execute("SELECT key, value_json FROM platform_settings").fetchall()
+    for r in rows:
+        try:
+            out[r["key"]] = json.loads(r["value_json"])
+        except Exception:
+            pass
+    return out
+
+
+def set_platform_settings(updates, actor_id):
+    now = int(time.time())
+    with closing(connect()) as conn:
+        for k, v in updates.items():
+            if k not in DEFAULT_PLATFORM_SETTINGS:
+                continue
+            conn.execute(
+                """
+                INSERT INTO platform_settings (key, value_json, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_by = excluded.updated_by, updated_at = excluded.updated_at
+                """,
+                (k, json.dumps(v), str(actor_id), now),
+            )
+        conn.commit()
+    return get_platform_settings()
+
+
+def record_backup_run(status, size_bytes=0, duration_ms=0, error=""):
+    now = int(time.time())
+    with closing(connect()) as conn:
+        conn.execute(
+            "INSERT INTO backup_runs (status, size_bytes, duration_ms, error, created_at) VALUES (?, ?, ?, ?, ?)",
+            (str(status), int(size_bytes), int(duration_ms), str(error or "")[:300], now),
+        )
+        conn.commit()
+
+
+def list_backup_runs(limit=15):
+    with closing(connect()) as conn:
+        rows = conn.execute("SELECT * FROM backup_runs ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def revoke_user_sessions(user_id):
+    now = int(time.time())
+    with closing(connect()) as conn:
+        conn.execute(
+            "INSERT INTO token_state (user_id, valid_after) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET valid_after = excluded.valid_after",
+            (str(user_id), now),
+        )
+        conn.commit()
+    return now
+
+
+def guild_overview_stats(guild_id):
+    gid = str(guild_id)
+    now = int(time.time())
+    since_24h = now - 86400
+    with closing(connect()) as conn:
+        msg_count = conn.execute("SELECT COUNT(*) AS n FROM messages WHERE deleted_at = 0 AND guild_id = ?", (gid,)).fetchone()["n"]
+        sched_active = conn.execute("SELECT COUNT(*) AS n FROM schedules WHERE guild_id = ? AND enabled = 1", (gid,)).fetchone()["n"]
+        kw_count = conn.execute("SELECT COUNT(*) AS n FROM keyword_rules WHERE guild_id = ?", (gid,)).fetchone()["n"]
+        feed_count = conn.execute("SELECT COUNT(*) AS n FROM feeds WHERE guild_id = ?", (gid,)).fetchone()["n"]
+        cmd_count = conn.execute("SELECT COUNT(*) AS n FROM custom_commands WHERE guild_id = ?", (gid,)).fetchone()["n"]
+        sticky_count = conn.execute("SELECT COUNT(*) AS n FROM stickies WHERE guild_id = ?", (gid,)).fetchone()["n"]
+        auto_row = conn.execute("SELECT welcome_enabled, goodbye_enabled FROM automation_settings WHERE guild_id = ?", (gid,)).fetchone()
+        wel_count = (1 if auto_row and auto_row["welcome_enabled"] else 0) + (1 if auto_row and auto_row["goodbye_enabled"] else 0)
+        sent_24h = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM schedule_deliveries d
+            JOIN schedules s ON s.id = d.schedule_id
+            WHERE s.guild_id = ? AND d.status = 'sent' AND d.updated_at >= ?
+            """,
+            (gid, since_24h),
+        ).fetchone()["n"]
+        failed_24h = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM schedule_deliveries d
+            JOIN schedules s ON s.id = d.schedule_id
+            WHERE s.guild_id = ? AND d.status = 'failed' AND d.updated_at >= ?
+            """,
+            (gid, since_24h),
+        ).fetchone()["n"]
+        upcoming = [
+            dict(r) for r in conn.execute(
+                """
+                SELECT s.id, s.action, s.channel_id, s.next_run, s.repeat_minutes, m.name AS message_name
+                FROM schedules s
+                JOIN messages m ON m.id = s.message_id
+                WHERE s.guild_id = ? AND s.enabled = 1
+                ORDER BY s.next_run ASC LIMIT 5
+                """,
+                (gid,),
+            ).fetchall()
+        ]
+        recent_activity = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM audit_log WHERE guild_id = ? ORDER BY id DESC LIMIT 6",
+                (gid,),
+            ).fetchall()
+        ]
+    return {
+        "messages": msg_count,
+        "active_schedules": sched_active,
+        "active_automations": kw_count + feed_count + cmd_count + sticky_count + wel_count,
+        "deliveries_24h": {"sent": sent_24h, "failed": failed_24h},
+        "upcoming_schedules": upcoming,
+        "recent_activity": recent_activity,
+    }
+
+
+def per_guild_admin_counts():
+    with closing(connect()) as conn:
+        msgs = {r["guild_id"]: r["n"] for r in conn.execute("SELECT guild_id, COUNT(*) AS n FROM messages WHERE deleted_at = 0 GROUP BY guild_id").fetchall()}
+        scheds = {r["guild_id"]: r["n"] for r in conn.execute("SELECT guild_id, COUNT(*) AS n FROM schedules WHERE enabled = 1 GROUP BY guild_id").fetchall()}
+        editors = {r["guild_id"]: r["n"] for r in conn.execute("SELECT guild_id, COUNT(*) AS n FROM guild_editors GROUP BY guild_id").fetchall()}
+        since_24h = int(time.time()) - 86400
+        fails = {
+            r["guild_id"]: r["n"] for r in conn.execute(
+                """
+                SELECT s.guild_id, COUNT(*) AS n
+                FROM schedule_deliveries d JOIN schedules s ON s.id = d.schedule_id
+                WHERE d.status = 'failed' AND d.updated_at >= ?
+                GROUP BY s.guild_id
+                """,
+                (since_24h,),
+            ).fetchall()
+        }
+    return {"messages": msgs, "schedules": scheds, "editors": editors, "failed_24h": fails}

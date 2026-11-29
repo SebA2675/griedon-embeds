@@ -177,7 +177,7 @@ async def login(n: str = ""):
 async def invite_bot():
     params = {
         "client_id": CLIENT_ID,
-        "permissions": "275415022656",
+        "permissions": "275683474496",
         "scope": "bot applications.commands",
     }
     return RedirectResponse("https://discord.com/oauth2/authorize?" + urlencode(params))
@@ -370,18 +370,26 @@ class EmbedBot(discord.Client):
             print("Approved all servers the bot is currently in (first run).")
         allowed = set(db.list_allowed_ids())
         for g in list(self.guilds):
+            db.upsert_guild_metadata(g.id, g.name, getattr(g, "owner_id", ""), getattr(g, "member_count", 0))
+            r = db.get_active_restriction(g.id)
+            if r and r["level"] == "blacklist":
+                await self.leave_unapproved(g)
+                continue
             if str(g.id) not in allowed:
-                if OPEN_REGISTRATION:
-                    db.allow_guild(str(g.id), g.name)
-                else:
-                    await self.leave_unapproved(g)
+                db.allow_guild(str(g.id), g.name)
 
     async def on_guild_join(self, guild):
+        db.upsert_guild_metadata(guild.id, guild.name, getattr(guild, "owner_id", ""), getattr(guild, "member_count", 0))
+        r = db.get_active_restriction(guild.id)
+        if r and r["level"] == "blacklist":
+            await self.leave_unapproved(guild)
+            return
         if str(guild.id) not in set(db.list_allowed_ids()):
-            if OPEN_REGISTRATION:
-                db.allow_guild(str(guild.id), guild.name)
-            else:
-                await self.leave_unapproved(guild)
+            db.allow_guild(str(guild.id), guild.name)
+
+    async def on_guild_remove(self, guild):
+        db.mark_guild_left(guild.id)
+        access.invalidate_guild(guild.id)
 
     async def on_interaction(self, interaction):
         await interactions.handle(interaction)

@@ -49,6 +49,9 @@ async def _deliver_one(client, d, claim_token):
         raise _PermanentFailure("Failed: the message was deleted")
 
     guild_id = str(msg["guild_id"] or "")
+    r = db.get_active_restriction(guild_id)
+    if r and r["level"] in ("restricted", "suspended", "blacklist"):
+        raise _PermanentFailure(f"Skipped: server is {r['level']}")
     guild = client.get_guild(int(guild_id)) if guild_id.isdigit() else None
     if guild is None:
         raise _PermanentFailure("Failed: the bot is not in that server any more")

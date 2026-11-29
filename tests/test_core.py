@@ -135,3 +135,40 @@ def test_permission_tiers_and_invalidation(temp_db):
             await access.require_guild(client, "222", "999", "100")
 
     asyncio.run(run())
+
+
+def test_server_restrictions_audit_and_platform_settings(temp_db):
+    db.allow_guild("500", "Test Guild")
+    db.upsert_guild_metadata("500", "Test Guild", "111", 42)
+    assert db.get_guild_metadata("500")["member_count_cached"] == 42
+
+    # Suspend server -> access.require_guild blocks normal admin, allows owner
+    db.set_server_restriction("500", "suspended", "Abuse check", "internal note", "999", expires_at=None)
+    assert db.get_active_restriction("500")["level"] == "suspended"
+
+    admin_member = SimpleNamespace(guild_permissions=SimpleNamespace(administrator=True, manage_webhooks=True))
+    guild = MagicMock()
+    guild.id = 500
+    guild.get_member = lambda uid: admin_member if uid == 111 else None
+    client = MagicMock()
+    client.get_guild = lambda gid: guild if gid == 500 else None
+
+    async def run():
+        with pytest.raises(Exception):
+            await access.require_guild(client, "111", "999", "500")
+        # Owner bypasses restriction for inspection
+        await access.require_guild(client, "999", "999", "500")
+
+        db.lift_server_restriction("500", "999")
+        assert db.get_active_restriction("500") is None
+        await access.require_guild(client, "111", "999", "500")
+
+    asyncio.run(run())
+
+    db.log_platform_action("999", "restrict_suspended", "guild", "500", {"reason": "Abuse check"})
+    audit = db.list_platform_audit(limit=10, q="500")
+    assert len(audit) == 1 and audit[0]["action"] == "restrict_suspended"
+
+    saved = db.set_platform_settings({"registration_mode": "open", "maintenance_mode": False, "global_notice": "Hello"}, "999")
+    assert saved["global_notice"] == "Hello"
+    assert db.guild_overview_stats("500")["messages"] == 0

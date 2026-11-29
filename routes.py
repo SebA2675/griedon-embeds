@@ -175,6 +175,20 @@ class AllowIn(StrictModel):
     name: str = ""
 
 
+class RestrictIn(StrictModel):
+    level: str  # warning | restricted | suspended | blacklist
+    reason: str = ""
+    internal_notes: str = ""
+    expires_hours: int = 0
+    leave_guild: bool = False
+
+
+class PlatformSettingsIn(StrictModel):
+    registration_mode: str = "open"
+    maintenance_mode: bool = False
+    global_notice: str = ""
+
+
 class ImportIn(StrictModel):
     data: dict
 
@@ -873,10 +887,10 @@ def make_router(require_user, get_client, owner_id):
     @router.get("/guilds")
     async def guilds(authorization: str = Header(default=None)):
         uid = require_user(authorization)
-        found = await access.accessible_guilds(get_client(), uid, owner_id)
-        stats = db.guild_summary_stats()
+        found = await access.accessible_guilds_with_roles(get_client(), uid, owner_id)
+        stats = await asyncio.to_thread(db.guild_summary_stats)
         out = []
-        for g in found:
+        for g, role in found:
             gid = str(g.id)
             st = stats.get(gid, {"count": 0, "last_edit": 0})
             out.append({
@@ -885,7 +899,62 @@ def make_router(require_user, get_client, owner_id):
                 "icon_url": str(g.icon.url) if g.icon else "",
                 "message_count": st["count"],
                 "last_edit": st["last_edit"],
+                "access_role": role,
+                "member_count": getattr(g, "member_count", 0) or 0,
             })
+        return out
+
+    @router.get("/guilds/{guild_id}/overview")
+    async def guild_overview(guild_id: str, authorization: str = Header(default=None)):
+        uid = require_user(authorization)
+        guild = await user_guild(uid, guild_id)
+        overview = await asyncio.to_thread(db.guild_overview_stats, guild.id)
+        bk = await asyncio.to_thread(db.get_brand_kit, guild.id)
+        me = guild.me
+        missing_perms = []
+        if me:
+            gp = me.guild_permissions
+            if not gp.view_channel:
+                missing_perms.append("View Channels")
+            if not gp.send_messages:
+                missing_perms.append("Send Messages")
+            if not gp.embed_links:
+                missing_perms.append("Embed Links")
+            if not gp.manage_webhooks:
+                missing_perms.append("Manage Webhooks")
+            if not gp.manage_roles:
+                missing_perms.append("Manage Roles")
+        overview["guild"] = {
+            "id": str(guild.id),
+            "name": guild.name,
+            "icon_url": str(guild.icon.url) if guild.icon else "",
+            "member_count": getattr(guild, "member_count", 0) or 0,
+            "missing_perms": missing_perms,
+        }
+        overview["brand_kit_configured"] = bool(bk and (bk.get("footer") or bk.get("color")))
+        return overview
+
+    @router.get("/guilds/{guild_id}/members")
+    async def guild_members(guild_id: str, q: str = "", authorization: str = Header(default=None)):
+        uid = require_user(authorization)
+        guild = await access.require_discord_admin(get_client(), uid, owner_id, guild_id)
+        query = q.strip().lower()
+        out = []
+        for m in guild.members:
+            if m.bot:
+                continue
+            uname = (m.name or "").lower()
+            dname = (m.display_name or "").lower()
+            if query and query not in uname and query not in dname and query not in str(m.id):
+                continue
+            out.append({
+                "id": str(m.id),
+                "username": m.name,
+                "display_name": m.display_name,
+                "avatar_url": str(m.display_avatar.url) if m.display_avatar else "",
+            })
+            if len(out) >= 25:
+                break
         return out
 
     @router.get("/guilds/{guild_id}/channels")
@@ -1471,39 +1540,245 @@ def make_router(require_user, get_client, owner_id):
 
     # ----- Owner-only server list -----
 
-    @router.get("/admin/servers")
-    async def admin_servers(authorization: str = Header(default=None)):
+    @router.get("/admin/overview")
+    async def admin_overview(authorization: str = Header(default=None)):
         require_owner_user(authorization)
-        joined = {str(g.id): g.name for g in get_client().guilds}
-        allowed = []
-
-        allowed_rows, pending, requests, storage = await asyncio.to_thread(
-            lambda: (db.list_allowed(), db.list_pending(), db.list_access_requests(), db.stats())
+        c = get_client()
+        joined = list(c.guilds)
+        storage, restrictions, counts, audit_recent, backups, settings = await asyncio.to_thread(
+            lambda: (
+                db.stats(),
+                db.list_active_restrictions(),
+                db.per_guild_admin_counts(),
+                db.list_platform_audit(limit=10),
+                db.list_backup_runs(limit=5),
+                db.get_platform_settings(),
+            )
         )
+        total_members = sum((getattr(g, "member_count", 0) or 0) for g in joined)
+        restricted_count = sum(1 for r in restrictions.values() if r["level"] in ("restricted", "suspended", "blacklist"))
+        failed_24h = sum(counts["failed_24h"].values())
+        return {
+            "joined_servers": len(joined),
+            "restricted_servers": restricted_count,
+            "total_members": total_members,
+            "failed_deliveries_24h": failed_24h,
+            "storage": storage,
+            "recent_audit": audit_recent,
+            "backups": backups,
+            "settings": settings,
+        }
+
+    @router.get("/admin/servers")
+    async def admin_servers(
+        q: str = "",
+        status: str = "all",
+        page: int = 1,
+        limit: int = 50,
+        authorization: str = Header(default=None),
+    ):
+        require_owner_user(authorization)
+        joined_map = {str(g.id): g for g in get_client().guilds}
+        allowed_rows, pending, requests, storage, meta_map, restrictions, counts = await asyncio.to_thread(
+            lambda: (
+                db.list_allowed(),
+                db.list_pending(),
+                db.list_access_requests(),
+                db.stats(),
+                db.list_guild_metadata(),
+                db.list_active_restrictions(),
+                db.per_guild_admin_counts(),
+            )
+        )
+        seen_ids = set()
+        all_rows = []
         for row in allowed_rows:
-            gid = row["guild_id"]
+            seen_ids.add(row["guild_id"])
+            all_rows.append((row["guild_id"], row["name"]))
+        for gid, g in joined_map.items():
+            if gid not in seen_ids:
+                seen_ids.add(gid)
+                all_rows.append((gid, g.name))
+
+        query = q.strip().lower()
+        allowed = []
+        for gid, fallback_name in all_rows:
+            g = joined_map.get(gid)
+            meta = meta_map.get(gid, {})
+            rest = restrictions.get(gid)
+            name = (g.name if g else None) or meta.get("name") or fallback_name or "(unknown)"
+            srv_status = rest["level"] if rest else ("active" if g else "left")
+            if query and query not in name.lower() and query not in gid:
+                continue
+            if status != "all" and srv_status != status:
+                continue
             allowed.append({
                 "id": gid,
-                "name": joined.get(gid) or row["name"],
-                "joined": gid in joined
+                "name": name,
+                "icon_url": str(g.icon.url) if (g and g.icon) else "",
+                "joined": g is not None,
+                "status": srv_status,
+                "restriction": rest,
+                "member_count": (getattr(g, "member_count", 0) or 0) if g else meta.get("member_count_cached", 0),
+                "owner_id": str(getattr(g, "owner_id", "") or meta.get("owner_id", "")),
+                "messages": counts["messages"].get(gid, 0),
+                "schedules": counts["schedules"].get(gid, 0),
+                "editors": counts["editors"].get(gid, 0),
+                "failed_24h": counts["failed_24h"].get(gid, 0),
+                "first_seen_at": meta.get("first_seen_at", 0),
+                "last_seen_at": meta.get("last_seen_at", 0),
             })
 
-        return {"allowed": allowed, "pending": pending, "requests": requests, "storage": storage}
+        total = len(allowed)
+        p = max(1, page)
+        lim = max(1, min(200, limit))
+        paged = allowed[(p - 1) * lim : p * lim]
+        return {
+            "allowed": paged,
+            "total": total,
+            "page": p,
+            "limit": lim,
+            "pending": pending,
+            "requests": requests,
+            "storage": storage,
+        }
+
+    @router.get("/admin/servers/{guild_id}")
+    async def admin_server_detail(guild_id: str, authorization: str = Header(default=None)):
+        require_owner_user(authorization)
+        if not guild_id.isdigit():
+            raise HTTPException(400, "Bad server id")
+        g = get_client().get_guild(int(guild_id))
+        meta, rest, history, overview, editors, deliveries = await asyncio.to_thread(
+            lambda: (
+                db.get_guild_metadata(guild_id),
+                db.get_active_restriction(guild_id),
+                db.list_restriction_history(guild_id, limit=25),
+                db.guild_overview_stats(guild_id),
+                db.list_editors(guild_id),
+                db.list_guild_deliveries(guild_id, limit=15),
+            )
+        )
+        missing_perms = []
+        if g and g.me:
+            gp = g.me.guild_permissions
+            for label, ok in [
+                ("View Channels", gp.view_channel),
+                ("Send Messages", gp.send_messages),
+                ("Embed Links", gp.embed_links),
+                ("Manage Webhooks", gp.manage_webhooks),
+                ("Manage Roles", gp.manage_roles),
+                ("Manage Messages", gp.manage_messages),
+            ]:
+                if not ok:
+                    missing_perms.append(label)
+        return {
+            "id": guild_id,
+            "name": (g.name if g else None) or (meta or {}).get("name") or "(unknown)",
+            "icon_url": str(g.icon.url) if (g and g.icon) else "",
+            "joined": g is not None,
+            "owner_id": str(getattr(g, "owner_id", "") or (meta or {}).get("owner_id", "")),
+            "member_count": (getattr(g, "member_count", 0) or 0) if g else (meta or {}).get("member_count_cached", 0),
+            "metadata": meta,
+            "restriction": rest,
+            "restriction_history": history,
+            "missing_perms": missing_perms,
+            "overview": overview,
+            "editors": editors,
+            "deliveries": deliveries,
+        }
+
+    @router.post("/admin/servers/{guild_id}/restrict")
+    async def admin_restrict_server(guild_id: str, body: RestrictIn, authorization: str = Header(default=None)):
+        uid = require_owner_user(authorization)
+        if not guild_id.isdigit():
+            raise HTTPException(400, "Bad server id")
+        level = body.level.strip().lower()
+        if level not in ("warning", "restricted", "suspended", "blacklist"):
+            raise HTTPException(400, "Invalid restriction level")
+        expires_at = (int(time.time()) + body.expires_hours * 3600) if body.expires_hours > 0 else None
+        rest = await asyncio.to_thread(
+            db.set_server_restriction,
+            guild_id,
+            level,
+            body.reason.strip(),
+            body.internal_notes.strip(),
+            uid,
+            expires_at,
+        )
+        await asyncio.to_thread(
+            db.log_platform_action,
+            uid,
+            f"restrict_{level}",
+            "guild",
+            guild_id,
+            {"reason": body.reason.strip(), "leave_guild": bool(body.leave_guild)},
+        )
+        if body.leave_guild:
+            guild = get_client().get_guild(int(guild_id))
+            if guild is not None:
+                await guild.leave()
+                await asyncio.to_thread(db.mark_guild_left, guild_id)
+        return {"ok": True, "restriction": rest}
+
+    @router.post("/admin/servers/{guild_id}/lift-restriction")
+    async def admin_lift_restriction(guild_id: str, authorization: str = Header(default=None)):
+        uid = require_owner_user(authorization)
+        if not guild_id.isdigit():
+            raise HTTPException(400, "Bad server id")
+        lifted = await asyncio.to_thread(db.lift_server_restriction, guild_id, uid)
+        await asyncio.to_thread(db.log_platform_action, uid, "lift_restriction", "guild", guild_id, {"lifted": lifted})
+        return {"ok": True, "lifted": lifted}
+
+    @router.get("/admin/audit")
+    async def admin_audit(q: str = "", action: str = "", limit: int = 100, authorization: str = Header(default=None)):
+        require_owner_user(authorization)
+        return await asyncio.to_thread(db.list_platform_audit, limit, q.strip(), action.strip())
+
+    @router.get("/admin/settings")
+    async def admin_get_settings(authorization: str = Header(default=None)):
+        require_owner_user(authorization)
+        return await asyncio.to_thread(db.get_platform_settings)
+
+    @router.put("/admin/settings")
+    async def admin_put_settings(body: PlatformSettingsIn, authorization: str = Header(default=None)):
+        uid = require_owner_user(authorization)
+        mode = body.registration_mode.strip().lower()
+        if mode not in ("open", "restricted_onboarding", "paused"):
+            raise HTTPException(400, "Invalid registration_mode")
+        updates = {
+            "registration_mode": mode,
+            "maintenance_mode": bool(body.maintenance_mode),
+            "global_notice": body.global_notice.strip()[:400],
+        }
+        saved = await asyncio.to_thread(db.set_platform_settings, updates, uid)
+        await asyncio.to_thread(db.log_platform_action, uid, "update_platform_settings", "platform", "global", updates)
+        return saved
+
+    @router.post("/admin/users/{user_id}/revoke-sessions")
+    async def admin_revoke_user(user_id: str, authorization: str = Header(default=None)):
+        uid = require_owner_user(authorization)
+        if not user_id.isdigit():
+            raise HTTPException(400, "Bad user id")
+        ts = await asyncio.to_thread(db.revoke_user_sessions, user_id)
+        await asyncio.to_thread(db.log_platform_action, uid, "revoke_user_sessions", "user", user_id, {"valid_after": ts})
+        return {"ok": True, "valid_after": ts}
 
     @router.post("/admin/allow")
     async def admin_allow(body: AllowIn, authorization: str = Header(default=None)):
-        require_owner_user(authorization)
+        uid = require_owner_user(authorization)
         gid = body.guild_id.strip()
 
         if not gid.isdigit():
             raise HTTPException(400, "A server ID is only numbers")
 
         db.allow_guild(gid, body.name.strip()[:100])
+        db.log_platform_action(uid, "allow_guild", "guild", gid, {"name": body.name.strip()[:100]})
         return {"ok": True}
 
     @router.delete("/admin/allow/{guild_id}")
     async def admin_remove(guild_id: str, authorization: str = Header(default=None)):
-        require_owner_user(authorization)
+        uid = require_owner_user(authorization)
 
         if not guild_id.isdigit():
             raise HTTPException(400, "Bad server id")
@@ -1514,7 +1789,9 @@ def make_router(require_user, get_client, owner_id):
         if guild is not None:
             db.add_pending(guild_id, guild.name)
             await guild.leave()
+            db.mark_guild_left(guild_id)
 
+        db.log_platform_action(uid, "remove_and_leave_guild", "guild", guild_id, {})
         return {"ok": True}
 
     @router.delete("/admin/pending/{guild_id}")
