@@ -2008,7 +2008,7 @@ def guild_overview_stats(guild_id):
     since_24h = now - 86400
     with closing(connect()) as conn:
         msg_count = conn.execute("SELECT COUNT(*) AS n FROM messages WHERE deleted_at = 0 AND guild_id = ?", (gid,)).fetchone()["n"]
-        sched_active = conn.execute("SELECT COUNT(*) AS n FROM schedules WHERE guild_id = ? AND enabled = 1", (gid,)).fetchone()["n"]
+        sched_active = conn.execute("SELECT COUNT(*) AS n FROM schedules WHERE guild_id = ? AND active = 1", (gid,)).fetchone()["n"]
         kw_count = conn.execute("SELECT COUNT(*) AS n FROM keyword_rules WHERE guild_id = ?", (gid,)).fetchone()["n"]
         feed_count = conn.execute("SELECT COUNT(*) AS n FROM feeds WHERE guild_id = ?", (gid,)).fetchone()["n"]
         cmd_count = conn.execute("SELECT COUNT(*) AS n FROM custom_commands WHERE guild_id = ?", (gid,)).fetchone()["n"]
@@ -2034,10 +2034,10 @@ def guild_overview_stats(guild_id):
         upcoming = [
             dict(r) for r in conn.execute(
                 """
-                SELECT s.id, s.action, s.channel_id, s.next_run, s.repeat_minutes, m.name AS message_name
+                SELECT s.id, s.action, s.channel_id, s.next_run, s.repeat_kind, m.name AS message_name
                 FROM schedules s
                 JOIN messages m ON m.id = s.message_id
-                WHERE s.guild_id = ? AND s.enabled = 1
+                WHERE s.guild_id = ? AND s.active = 1
                 ORDER BY s.next_run ASC LIMIT 5
                 """,
                 (gid,),
@@ -2062,7 +2062,7 @@ def guild_overview_stats(guild_id):
 def per_guild_admin_counts():
     with closing(connect()) as conn:
         msgs = {r["guild_id"]: r["n"] for r in conn.execute("SELECT guild_id, COUNT(*) AS n FROM messages WHERE deleted_at = 0 GROUP BY guild_id").fetchall()}
-        scheds = {r["guild_id"]: r["n"] for r in conn.execute("SELECT guild_id, COUNT(*) AS n FROM schedules WHERE enabled = 1 GROUP BY guild_id").fetchall()}
+        scheds = {r["guild_id"]: r["n"] for r in conn.execute("SELECT guild_id, COUNT(*) AS n FROM schedules WHERE active = 1 GROUP BY guild_id").fetchall()}
         editors = {r["guild_id"]: r["n"] for r in conn.execute("SELECT guild_id, COUNT(*) AS n FROM guild_editors GROUP BY guild_id").fetchall()}
         since_24h = int(time.time()) - 86400
         fails = {
