@@ -1336,20 +1336,23 @@ def make_router(require_user, get_client, owner_id):
         guild = await user_guild(uid, guild_id)
         gid = str(guild.id)
 
+        msgs, tpls = await asyncio.to_thread(
+            lambda: (db.list_messages_full(gid), db.list_templates_full(gid))
+        )
         return {
             "format": "embed-dashboard-backup",
             "version": 1,
             "guild_id": gid,
             "exported_at": int(time.time()),
-            "messages": [
-                {"name": m["name"], "layout": m["layout"]}
-                for m in db.list_messages_full(gid)
-            ],
-            "templates": [
-                {"name": t["name"], "layout": t["layout"]}
-                for t in db.list_templates_full(gid)
-            ]
+            "messages": [{"name": m["name"], "layout": m["layout"]} for m in msgs],
+            "templates": [{"name": t["name"], "layout": t["layout"]} for t in tpls],
         }
+
+    @router.get("/guilds/{guild_id}/deliveries")
+    async def list_guild_deliveries(guild_id: str, authorization: str = Header(default=None)):
+        uid = require_user(authorization)
+        await user_guild(uid, guild_id)
+        return await asyncio.to_thread(db.list_guild_deliveries, guild_id, 25)
 
     @router.post("/guilds/{guild_id}/import")
     async def import_data(guild_id: str, body: ImportIn, authorization: str = Header(default=None)):
@@ -1474,7 +1477,10 @@ def make_router(require_user, get_client, owner_id):
         joined = {str(g.id): g.name for g in get_client().guilds}
         allowed = []
 
-        for row in db.list_allowed():
+        allowed_rows, pending, requests, storage = await asyncio.to_thread(
+            lambda: (db.list_allowed(), db.list_pending(), db.list_access_requests(), db.stats())
+        )
+        for row in allowed_rows:
             gid = row["guild_id"]
             allowed.append({
                 "id": gid,
@@ -1482,7 +1488,7 @@ def make_router(require_user, get_client, owner_id):
                 "joined": gid in joined
             })
 
-        return {"allowed": allowed, "pending": db.list_pending(), "requests": db.list_access_requests(), "storage": db.stats()}
+        return {"allowed": allowed, "pending": pending, "requests": requests, "storage": storage}
 
     @router.post("/admin/allow")
     async def admin_allow(body: AllowIn, authorization: str = Header(default=None)):

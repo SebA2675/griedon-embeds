@@ -40,6 +40,7 @@ def get_setting(name):
 CLIENT_ID = get_setting("DISCORD_CLIENT_ID")
 CLIENT_SECRET = get_setting("DISCORD_CLIENT_SECRET")
 OWNER_ID = get_setting("OWNER_ID")
+OPEN_REGISTRATION = str(get_setting("OPEN_REGISTRATION") or "").strip().lower() in ("1", "true", "yes")
 JWT_SECRET = get_setting("JWT_SECRET")
 API_URL = (get_setting("API_URL") or "").rstrip("/")
 DASHBOARD_ORIGIN = (get_setting("DASHBOARD_ORIGIN") or "https://example.me").rstrip("/")
@@ -278,6 +279,36 @@ class EmbedBot(discord.Client):
             db.set_posted(m["id"], str(inter.guild.id), str(inter.channel.id), str(sent.id))
             await inter.response.send_message(f"Posted **{m['name']}**!", ephemeral=True)
 
+        @self.tree.command(name="post", description="Post any saved dashboard message by name")
+        @discord.app_commands.describe(message="Saved message to post")
+        async def cmd_post(inter: discord.Interaction, message: str):
+            if not inter.guild or not (inter.user.guild_permissions.administrator or db.is_editor(inter.guild.id, inter.user.id)):
+                await inter.response.send_message("Only server Admins or Editors can use this.", ephemeral=True)
+                return
+            if not message.isdigit():
+                await inter.response.send_message("Please pick a message from the autocomplete list.", ephemeral=True)
+                return
+            m = db.get_message(int(message))
+            if not m or str(m.get("guild_id")) != str(inter.guild.id):
+                await inter.response.send_message("Message not found for this server.", ephemeral=True)
+                return
+            resolved = variables.resolve_layout(m["layout"], guild=inter.guild, channel=inter.channel, user=inter.user)
+            payload = builder.build_payload(resolved, m["id"])
+            sent = await inter.channel.send(**payload, allowed_mentions=discord.AllowedMentions(everyone=False, roles=True, users=True, replied_user=False))
+            db.set_posted(m["id"], str(inter.guild.id), str(inter.channel.id), str(sent.id))
+            await inter.response.send_message(f"Posted **{m['name']}**!", ephemeral=True)
+
+        @cmd_post.autocomplete("message")
+        async def cmd_post_ac(inter: discord.Interaction, current: str):
+            if not inter.guild:
+                return []
+            q = current.strip().lower()
+            msgs = db.list_messages(str(inter.guild.id))
+            return [
+                discord.app_commands.Choice(name=f"{m['name'][:80]} (#{m['id']})", value=str(m["id"]))
+                for m in msgs if not q or q in m["name"].lower()
+            ][:25]
+
         @self.tree.command(name="faq", description="Send a server custom command message")
         @discord.app_commands.describe(command="Name of the custom command")
         async def cmd_faq(inter: discord.Interaction, command: str):
@@ -340,11 +371,17 @@ class EmbedBot(discord.Client):
         allowed = set(db.list_allowed_ids())
         for g in list(self.guilds):
             if str(g.id) not in allowed:
-                await self.leave_unapproved(g)
+                if OPEN_REGISTRATION:
+                    db.allow_guild(str(g.id), g.name)
+                else:
+                    await self.leave_unapproved(g)
 
     async def on_guild_join(self, guild):
         if str(guild.id) not in set(db.list_allowed_ids()):
-            await self.leave_unapproved(guild)
+            if OPEN_REGISTRATION:
+                db.allow_guild(str(guild.id), guild.name)
+            else:
+                await self.leave_unapproved(guild)
 
     async def on_interaction(self, interaction):
         await interactions.handle(interaction)

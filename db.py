@@ -1682,3 +1682,20 @@ def retry_or_fail_delivery(delivery_id, schedule_id, claim_token, now, next_retr
         )
         conn.commit()
         return "retrying"
+
+
+def list_guild_deliveries(guild_id, limit=25):
+    with closing(connect()) as conn:
+        rows = conn.execute(
+            """
+            SELECT d.id, d.schedule_id, d.scheduled_for, d.action, d.channel_id,
+                   d.message_name, d.status, d.attempt_count, d.last_error, d.updated_at
+            FROM schedule_deliveries d
+            JOIN schedules s ON s.id = d.schedule_id
+            WHERE s.guild_id = ?
+            ORDER BY d.id DESC
+            LIMIT ?
+            """,
+            (str(guild_id), int(limit)),
+        ).fetchall()
+    return [dict(r) for r in rows]
