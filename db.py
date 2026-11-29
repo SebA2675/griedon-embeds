@@ -399,6 +399,7 @@ def to_dict(row, full=True):
         "posted_message_id": row["posted_message_id"],
         "webhook_id": row["webhook_id"],
         "updated_at": row["updated_at"],
+        "version": row["version"] if "version" in row.keys() else 1,
         "changed": row_changed(row),
     }
     if full:
