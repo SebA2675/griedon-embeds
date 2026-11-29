@@ -909,7 +909,7 @@ def make_router(require_user, get_client, owner_id):
         uid = require_user(authorization)
         guild = await user_guild(uid, guild_id)
         overview = await asyncio.to_thread(db.guild_overview_stats, guild.id)
-        bk = await asyncio.to_thread(db.get_brand_kit, guild.id)
+        bk = await asyncio.to_thread(db.get_server_settings, guild.id)
         me = guild.me
         missing_perms = []
         if me:
@@ -931,7 +931,7 @@ def make_router(require_user, get_client, owner_id):
             "member_count": getattr(guild, "member_count", 0) or 0,
             "missing_perms": missing_perms,
         }
-        overview["brand_kit_configured"] = bool(bk and (bk.get("footer") or bk.get("color")))
+        overview["brand_kit_configured"] = bool(bk and (bk.get("default_footer") or bk.get("updated_at")))
         return overview
 
     @router.get("/guilds/{guild_id}/members")
