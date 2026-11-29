@@ -90,7 +90,7 @@ def require_user(authorization):
     return sub
 
 
-app = FastAPI()
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 MAX_BODY_BYTES = 4000000
 RATE_WINDOW = 60
@@ -125,7 +125,12 @@ async def guard(request, call_next):
     auth = request.url.path.startswith("/auth/")
     if too_many(("a:" if auth else "i:") + ip, AUTH_LIMIT if auth else IP_LIMIT):
         return JSONResponse({"detail": "Too many requests. Slow down."}, status_code=429, headers={"Retry-After": "60"})
-    return await call_next(request)
+    resp = await call_next(request)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
 
 
 app.add_middleware(

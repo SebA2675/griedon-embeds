@@ -1996,7 +1996,7 @@ def make_router(require_user, get_client, owner_id):
                     broken.append({"url": u, "reason": "Unsafe or non-https URL"})
                     continue
                 try:
-                    async with sess.head(u, allow_redirects=True) as resp:
+                    async with sess.head(u, allow_redirects=False) as resp:
                         if resp.status >= 400:
                             broken.append({"url": u, "reason": f"HTTP {resp.status}"})
                 except Exception:

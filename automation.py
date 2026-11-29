@@ -203,7 +203,7 @@ async def check_feeds(client: discord.Client):
                 db.update_feed_state(f["id"], f["last_seen"], now, "Blocked unsafe URL")
                 continue
             try:
-                async with session.get(url, headers={"User-Agent": "GriedonEmbeds/1.0"}, max_redirects=3) as resp:
+                async with session.get(url, headers={"User-Agent": "GriedonEmbeds/1.0"}, allow_redirects=False) as resp:
                     if resp.status != 200:
                         db.update_feed_state(f["id"], f["last_seen"], now, f"HTTP {resp.status}")
                         continue
